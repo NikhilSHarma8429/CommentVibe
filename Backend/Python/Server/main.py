@@ -46,6 +46,18 @@ MODEL_DIR = Path(os.getenv("MODEL_DIR", Path(__file__).resolve().parent.parent /
 
 ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
 
+# AI feedback providers, tried in this order; a provider without its key/settings is skipped.
+LLM_PROVIDERS = [p.strip().lower() for p in os.getenv("LLM_PROVIDERS", "groq,cloudflare,gemini").split(",") if p.strip()]
+LLM_TIMEOUT = env_int("LLM_TIMEOUT", 45)   # seconds to wait for one provider before trying the next
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_API = "https://api.groq.com/openai/v1/chat/completions"
+
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
+CF_AI_TOKEN = os.getenv("CF_AI_TOKEN")
+CF_AI_MODEL = os.getenv("CF_AI_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 # "gemini-flash-latest" is Google's alias for the current Flash model; pin a specific model ID here if you prefer.
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
@@ -62,9 +74,9 @@ STATS_LIMIT = env_int("STATS_LIMIT", 30)       # video-stats lookups per visitor
 RATE_WINDOW = env_int("RATE_WINDOW", 600)      # seconds
 
 MAX_TOKENS = 128            # same max_length the model was fine-tuned with
-TOP_PER_SENTIMENT = 50      # most-liked comments per sentiment sent to the LLM
+TOP_PER_SENTIMENT = 20      # most-liked comments per sentiment sent to the LLM (~3-4k tokens in total)
 TOP_OVERALL = 10            # most-liked comments shown in the UI
-MAX_COMMENT_CHARS = 500     # long comments are clipped before going to the LLM
+MAX_COMMENT_CHARS = 300     # long comments are clipped before going to the LLM
 
 # Training labels: 0 = negative, 1 = neutral, 2 = positive (used when the model config has no label names)
 DEFAULT_LABELS = ["negative", "neutral", "positive"]
@@ -208,8 +220,10 @@ async def fetch_comments(
 
 
 # ---------------------------------------------------------------------------
-# Gemini feedback
+# AI feedback: one request, tried on each configured provider in turn
 # ---------------------------------------------------------------------------
+FEEDBACK_KINDS = ("positive", "negative", "overall")
+
 FEEDBACK_PROMPT = """You are helping a YouTube creator understand how viewers reacted to their video.
 Below are the most-liked comments, grouped by the sentiment our classifier assigned them.
 
@@ -220,6 +234,8 @@ Write three pieces of feedback:
 
 Use numbered points ("1. ...") inside each piece. Base everything only on the comments.
 If a group has no comments, say so briefly in that piece instead of guessing.
+
+Reply with only a JSON object with three string fields: "positive", "negative" and "overall".
 
 POSITIVE COMMENTS:
 {positive}
@@ -233,39 +249,139 @@ NEUTRAL COMMENTS:
 
 FEEDBACK_SCHEMA = {
     "type": "OBJECT",
-    "properties": {
-        "positive": {"type": "STRING"},
-        "negative": {"type": "STRING"},
-        "overall": {"type": "STRING"},
-    },
-    "required": ["positive", "negative", "overall"],
+    "properties": {kind: {"type": "STRING"} for kind in FEEDBACK_KINDS},
+    "required": list(FEEDBACK_KINDS),
 }
+
+
+class LLMError(Exception):
+    """A provider failed; the message is a short, readable reason."""
 
 
 def format_comments(comments: List[str]) -> str:
     return "\n".join(f"- {c[:MAX_COMMENT_CHARS]}" for c in comments) or "(none)"
 
 
-def gemini_error(response: httpx.Response) -> HTTPException:
+def parse_feedback(text: str) -> Dict[str, str]:
+    """Read the JSON reply, tolerating code fences or text around it and lists instead of strings."""
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise LLMError("reply was not JSON")
     try:
-        error = response.json().get("error", {})
-        message, status = error.get("message", response.text), error.get("status", "")
+        data = json.loads(text[start:end + 1])
     except ValueError:
-        message, status = response.text, ""
+        raise LLMError("reply was not valid JSON")
+    if not isinstance(data, dict):
+        raise LLMError("reply was not a JSON object")
 
-    if response.status_code == 429 or status == "RESOURCE_EXHAUSTED":
-        return HTTPException(429, "Gemini API rate limit or free-tier quota reached. Try again in a minute.")
-    if response.status_code in (401, 403) or "API key" in message:
-        return HTTPException(502, f"Gemini API rejected the API key: {message}")
-    if response.status_code == 404:
-        return HTTPException(502, f"Gemini model '{GEMINI_MODEL}' was not found. Set GEMINI_MODEL to a valid model ID.")
-    return HTTPException(502, f"Gemini API error ({response.status_code}): {message}")
+    result = {}
+    for kind in FEEDBACK_KINDS:
+        value = data.get(kind, "")
+        if isinstance(value, list):
+            value = "\n".join(f"{i}. {item}" for i, item in enumerate(value, 1))
+        result[kind] = str(value).strip()
+    if not any(result.values()):
+        raise LLMError("reply had no feedback")
+    return result
+
+
+def describe_http_error(response: httpx.Response) -> str:
+    message = ""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            message = str(error.get("message", ""))
+        elif isinstance(error, str):
+            message = error
+        elif body.get("errors"):
+            message = str((body["errors"][0] or {}).get("message", ""))
+
+    code = response.status_code
+    if code == 429:
+        return "rate limit or free quota reached"
+    if code in (401, 403):
+        return f"API key or token rejected{f' ({message[:150]})' if message else ''}"
+    if code >= 500:
+        return f"service overloaded or down ({code})"
+    return f"error {code}{f': {message[:200]}' if message else ''}"
+
+
+async def call_openai_compatible(client: httpx.AsyncClient, url: str, token: str, body: dict) -> Dict[str, str]:
+    response = await client.post(url, headers={"Authorization": f"Bearer {token}"}, json=body)
+    if response.status_code != 200:
+        raise LLMError(describe_http_error(response))
+    try:
+        text = response.json()["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise LLMError("unexpected response format")
+    return parse_feedback(text)
+
+
+async def call_groq(client: httpx.AsyncClient, prompt: str) -> Dict[str, str]:
+    body = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.3,
+        "max_completion_tokens": 2000,
+        "response_format": {"type": "json_object"},
+    }
+    if "gpt-oss" in GROQ_MODEL:
+        body["reasoning_effort"] = "low"  # summarizing needs little reasoning; keeps replies fast
+    return await call_openai_compatible(client, GROQ_API, GROQ_API_KEY, body)
+
+
+async def call_cloudflare(client: httpx.AsyncClient, prompt: str) -> Dict[str, str]:
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+    body = {
+        "model": CF_AI_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.3,
+        "max_tokens": 2000,
+    }
+    return await call_openai_compatible(client, url, CF_AI_TOKEN, body)
+
+
+async def call_gemini(client: httpx.AsyncClient, prompt: str) -> Dict[str, str]:
+    response = await client.post(
+        f"{GEMINI_API}/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_API_KEY},
+        json={
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "responseSchema": FEEDBACK_SCHEMA},
+        },
+    )
+    if response.status_code != 200:
+        raise LLMError(describe_http_error(response))
+    data = response.json()
+    try:
+        text = "".join(part.get("text", "") for part in data["candidates"][0]["content"]["parts"])
+    except (KeyError, IndexError, TypeError):
+        reason = (data.get("promptFeedback") or {}).get("blockReason") or (data.get("candidates") or [{}])[0].get("finishReason")
+        raise LLMError(f"no usable reply{f' ({reason})' if reason else ''}")
+    return parse_feedback(text)
+
+
+PROVIDERS = {
+    # name: (display name, is it configured?, call)
+    "groq": ("Groq", lambda: bool(GROQ_API_KEY), call_groq),
+    "cloudflare": ("Cloudflare AI", lambda: bool(CF_ACCOUNT_ID and CF_AI_TOKEN), call_cloudflare),
+    "gemini": ("Gemini", lambda: bool(GEMINI_API_KEY), call_gemini),
+}
+
+
+def configured_providers() -> List[str]:
+    return [name for name in LLM_PROVIDERS if name in PROVIDERS and PROVIDERS[name][1]()]
 
 
 async def generate_feedback(samples: Dict[str, List[str]]) -> Dict[str, str]:
-    """One Gemini call that returns positive, negative and overall feedback together."""
-    if not GEMINI_API_KEY:
-        raise HTTPException(500, "GEMINI_API_KEY is not set on the backend.")
+    """One request for positive, negative and overall feedback; falls back to the next provider on failure."""
+    providers = configured_providers()
+    if not providers:
+        raise HTTPException(500, "No AI provider is configured on the backend (set GROQ_API_KEY, CF_ACCOUNT_ID + CF_AI_TOKEN, or GEMINI_API_KEY).")
 
     prompt = FEEDBACK_PROMPT.format(
         positive=format_comments(samples.get("positive", [])),
@@ -273,34 +389,25 @@ async def generate_feedback(samples: Dict[str, List[str]]) -> Dict[str, str]:
         neutral=format_comments(samples.get("neutral", [])),
     )
 
-    async with httpx.AsyncClient(timeout=120) as client:
-        try:
-            response = await client.post(
-                f"{GEMINI_API}/models/{GEMINI_MODEL}:generateContent",
-                headers={"x-goog-api-key": GEMINI_API_KEY},
-                json={
-                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                    "generationConfig": {
-                        "responseMimeType": "application/json",
-                        "responseSchema": FEEDBACK_SCHEMA,
-                    },
-                },
-            )
-        except httpx.HTTPError as e:
-            raise HTTPException(502, f"Could not reach the Gemini API: {e}")
+    failures = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(LLM_TIMEOUT, connect=10)) as client:
+        for name in providers:
+            display, _, call = PROVIDERS[name]
+            started = time.monotonic()
+            try:
+                result = await call(client, prompt)
+                logger.info("Feedback from %s in %.1fs", display, time.monotonic() - started)
+                return result
+            except LLMError as e:
+                reason = str(e)
+            except httpx.TimeoutException:
+                reason = f"no reply within {LLM_TIMEOUT}s"
+            except httpx.HTTPError as e:
+                reason = f"could not connect ({type(e).__name__})"
+            logger.warning("Feedback from %s failed after %.1fs: %s", display, time.monotonic() - started, reason)
+            failures.append(f"{display}: {reason}")
 
-    if response.status_code != 200:
-        raise gemini_error(response)
-
-    data = response.json()
-    try:
-        text = "".join(part.get("text", "") for part in data["candidates"][0]["content"]["parts"])
-        result = json.loads(text)
-    except (KeyError, IndexError, ValueError):
-        reason = (data.get("promptFeedback") or {}).get("blockReason") or (data.get("candidates") or [{}])[0].get("finishReason")
-        raise HTTPException(502, f"Gemini returned no usable feedback{f' ({reason})' if reason else ''}.")
-
-    return {kind: str(result.get(kind, "")) for kind in ("positive", "negative", "overall")}
+    raise HTTPException(502, f"AI feedback is unavailable right now ({'; '.join(failures)}). Try again in a minute.")
 
 
 # ---------------------------------------------------------------------------
@@ -372,10 +479,12 @@ async def run_job(job: dict):
     def on_fetched(n: int):
         job["fetched"] = n
 
+    started = time.monotonic()
     async with httpx.AsyncClient(timeout=30) as client:
         comments = await fetch_comments(client, job["videoId"], MAX_COMMENTS, on_fetched)
     if not comments:
         raise HTTPException(404, "No comments found for this video.")
+    logger.info("Job %s: fetched %d comments in %.1fs", job["id"], len(comments), time.monotonic() - started)
 
     job["status"] = "classifying"
     job["total"] = len(comments)
@@ -384,7 +493,9 @@ async def run_job(job: dict):
         job["classified"] = n
 
     # BERT is CPU/GPU bound, so run it off the event loop.
+    started = time.monotonic()
     predictions = await run_in_threadpool(classify, [c["comment"] for c in comments], on_classified)
+    logger.info("Job %s: classified %d comments in %.1fs", job["id"], len(comments), time.monotonic() - started)
     counts, top_comments, samples = summarize(comments, predictions)
     job["result"] = {"videoId": job["videoId"], "total": len(comments), "counts": counts, "topComments": top_comments}
 
