@@ -25,7 +25,7 @@ export const Home = () => {
         </div>
         <div className="hero-image">
           <video
-            src="/images/Commentvibevd.mp4"
+            src={`${import.meta.env.BASE_URL}images/Commentvibevd.mp4`}
             alt="Our Logo"
             className="banner-image"
             autoPlay

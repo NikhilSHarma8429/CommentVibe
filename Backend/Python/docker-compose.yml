@@ -1,0 +1,31 @@
+services:
+  commentvibe-api:
+    build: .
+    container_name: commentvibe-api
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./final_model:/app/final_model:ro
+    ports:
+      # Only reachable from the VPS itself; the Cloudflare Tunnel connects here.
+      # Never change this to "8000:8000": Docker would open it to the internet, bypassing the firewall.
+      - "127.0.0.1:8000:8000"
+    # Resource caps so the business site and the Minecraft server always come first
+    cpus: ${TORCH_THREADS:-1}   # same number of cores the model uses (set in .env)
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpu_shares: 256          # low priority when the CPU is busy (default is 1024)
+    pids_limit: 200
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/commentvibe/')"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3

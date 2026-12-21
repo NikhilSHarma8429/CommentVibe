@@ -1,0 +1,5 @@
+.env
+.env.*
+final_model/
+**/__pycache__/
+*.csv
