@@ -1,0 +1,21 @@
+// Cloudflare Workers deployment for the frontend.
+// The built site is served at nikhilsharma.space/commentvibe/ straight from Cloudflare (no VPS involved).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Must match the Worker's name in the Cloudflare dashboard
+  "name": "commentvibe",
+  "main": "worker.js",
+  "compatibility_date": "2025-09-01",
+  "assets": {
+    // vite.config.js builds into dist/commentvibe/, so files are found at /commentvibe/...
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "none"
+  },
+  "routes": [
+    { "pattern": "nikhilsharma.space/commentvibe*", "zone_name": "nikhilsharma.space" }
+  ],
+  // Only reachable on nikhilsharma.space, not on a *.workers.dev address
+  "workers_dev": false,
+  "preview_urls": false
+}
